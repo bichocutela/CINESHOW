@@ -193,8 +193,8 @@ class TitleInformationService {
                   : item.genre.toLowerCase().contains('dorama')
                       ? '5'
                       : '2';
-          final html = await read(Uri.https('superflixapi.fun', '/pesquisar',
-              {'s': item.title, 'paged': '1', 'type': type}));
+          final html = await read(Uri.https(Uri.parse(superflixOrigin).host,
+              '/pesquisar', {'s': item.title, 'paged': '1', 'type': type}));
           final matches = parseSuperflixCards(html, kind: item.kind)
               .expand((v) => v.sources)
               .where((v) => v.sourceId == entry.sourceId)

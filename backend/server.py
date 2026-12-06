@@ -22,6 +22,8 @@ def sync_one(provider):
     a = adapter(provider)
     try:
         items = a.home()
+        if not items:
+            raise ValueError('Source returned no recognized catalog entries')
         with connection() as db:
             old = db.execute('SELECT payload FROM snapshots WHERE provider=?', (provider,)).fetchone()
             if old:

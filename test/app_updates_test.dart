@@ -7,6 +7,33 @@ void main() {
     expect(UpdateRelease.isNewer('v0.2.1', '0.2.1'), isFalse);
     expect(UpdateRelease.isNewer('v0.2.1', '0.3.0'), isFalse);
   });
+  test('resposta incompleta não derruba a busca por APK válido', () {
+    final valid = <String, dynamic>{
+      'name': 'CINESHOW-v0.6.7.apk',
+      'browser_download_url':
+          'https://github.com/bichocutela/CINESHOW/releases/download/v0.6.7/CINESHOW-v0.6.7.apk',
+      'digest': 'sha256:${List.filled(64, 'a').join()}',
+    };
+    expect(UpdateRelease.fromGitHub({'tag_name': 7}), isNull);
+    expect(
+      UpdateRelease.fromGitHub({'tag_name': 'v0.6.7', 'assets': {}}),
+      isNull,
+    );
+    expect(
+      UpdateRelease.fromGitHub({
+        'tag_name': 'v0.6.7',
+        'assets': [
+          null,
+          {...valid, 'digest': 7},
+          valid,
+        ],
+      })?.version,
+      '0.6.7',
+    );
+    expect(UpdateRelease.isNewer('sem-versão', '0.6.6'), isFalse);
+    expect(UpdateRelease.isNewer('v0.6.7-beta', '0.6.6'), isFalse);
+    expect(UpdateRelease.isNewer('v0.6.7', '0.6.6+18'), isTrue);
+  });
   test('só aceita APK oficial com hash e release final completo', () {
     final asset = <String, dynamic>{
       'name': 'CINESHOW-v0.2.1.apk',

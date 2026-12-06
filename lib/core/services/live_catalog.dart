@@ -48,14 +48,36 @@ class LiveCatalog {
   final amyThemedIds = <String>{};
   final _key = 'cineshow.catalog.v1';
   final categoryCache = <String, CatalogResult>{};
+  List<MediaItem> _decodeCachedCatalog(String raw) {
+    final result = <MediaItem>[];
+    try {
+      final rows = jsonDecode(raw);
+      if (rows is! List) return result;
+      for (final row in rows.whereType<Map>()) {
+        try {
+          final item = MediaItem.fromJson(Map<String, dynamic>.from(row));
+          if (item.title.trim().isNotEmpty) result.add(item);
+        } catch (_) {
+          // A damaged record must not hide the remaining valid titles.
+        }
+      }
+    } on FormatException {
+      // Fall back to the bundled snapshot when the saved document is corrupt.
+    }
+    return result;
+  }
+
   Future<List<MediaItem>> cached() async {
     final prefs = await SharedPreferences.getInstance();
-    final stored = prefs.getString(_key);
+    final stored = prefs.get(_key);
+    if (stored is String) {
+      final items = _decodeCachedCatalog(stored);
+      if (items.isNotEmpty) return items;
+    }
     try {
-      final raw = stored ?? await rootBundle.loadString('assets/catalog.json');
-      return (jsonDecode(raw) as List)
-          .map((j) => MediaItem.fromJson(Map<String, dynamic>.from(j as Map)))
-          .toList();
+      return _decodeCachedCatalog(
+        await rootBundle.loadString('assets/catalog.json'),
+      );
     } catch (_) {
       return [];
     }
@@ -92,8 +114,19 @@ class LiveCatalog {
             items = _merge([...items, ...await extra(query: query)]);
           } catch (_) {}
         }
-        if (query == null) await _save(items);
+        if (query == null) {
+          if (items.isEmpty && previous.isNotEmpty) {
+            return CatalogResult(previous, ['API']);
+          }
+          if (items.isNotEmpty) await _save(items);
+        }
         return CatalogResult(items, []);
+      } catch (_) {
+        if (query == null && previous.isNotEmpty) {
+          return CatalogResult(previous, ['API']);
+        }
+        // Continue with the app's usual public sources if the optional API
+        // fails and there is no saved home catalog (or this is a search).
       } finally {
         client.close();
       }

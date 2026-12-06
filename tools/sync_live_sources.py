@@ -10,7 +10,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from urllib.parse import urlsplit
 
+# Keep the existing snapshot identity so already installed APKs can still read it.
 ORIGIN = 'https://superflixapi.fun'
+FETCH_ORIGIN = 'https://superflixapi.boats'
+DIRECTORY_HOSTS = {urlsplit(ORIGIN).netloc, urlsplit(FETCH_ORIGIN).netloc}
 DIRECTORIES = [('superflix_channels.json', 'canais', False),
                ('superflix_events.json', 'eventos', True)]
 FIELDS = {'id', 'name', 'title', 'description', 'logo_url', 'embed_url', 'category',
@@ -33,14 +36,17 @@ def clean_rows(raw, events=False):
             continue
         if str(item.get('category', '')).strip().lower() in ('adulto', 'adultos', 'xxx'):
             continue
-        url = urlsplit(str(item.get('play_event_url' if events else 'embed_url', '')))
-        if (url.scheme != 'https' or url.netloc != 'superflixapi.fun'
+        key = 'play_event_url' if events else 'embed_url'
+        url = urlsplit(str(item.get(key, '')))
+        if (url.scheme != 'https' or url.netloc not in DIRECTORY_HOSTS
                 or not url.path.startswith('/eventos/' if events else '/canal/')):
             continue
         name = item.get('title' if events else 'name')
         if not isinstance(name, str) or not name.strip():
             continue
-        rows.append({k: v for k, v in item.items() if k in FIELDS})
+        row = {k: v for k, v in item.items() if k in FIELDS}
+        row[key] = url._replace(netloc=urlsplit(ORIGIN).netloc).geturl()
+        rows.append(row)
     if not rows:
         raise ValueError('Empty or incompatible directory must not replace a valid snapshot')
     return rows
@@ -101,7 +107,7 @@ def snapshots(previous=None, fetch=request_json, sleep=time.sleep, report=None):
         for attempt in range(3):
             attempts += 1
             try:
-                raw = fetch(ORIGIN + '/lista?category=' + category + '&format=json&limit=500')
+                raw = fetch(FETCH_ORIGIN + '/lista?category=' + category + '&format=json&limit=500')
                 result[name] = {'source': ORIGIN,
                                 'fetchedAt': datetime.now(timezone.utc).isoformat(),
                                 'items': clean_rows(raw, events)}

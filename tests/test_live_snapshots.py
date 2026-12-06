@@ -10,6 +10,25 @@ class LiveSnapshotTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertNotIn('token', rows[0])
         self.assertNotIn('play_event_direct_url', rows[0])
+    def test_new_public_api_keeps_old_wire_format_for_existing_apks(self):
+        from tools.sync_live_sources import FETCH_ORIGIN, ORIGIN, snapshots
+        urls = []
+
+        def fetch(url):
+            urls.append(url)
+            if 'category=eventos' in url:
+                return {'success': True, 'data': []}
+            return {'success': True, 'data': [{
+                'id': 'test', 'name': 'Public channel',
+                'embed_url': FETCH_ORIGIN + '/canal/test',
+            }]}
+
+        result = snapshots(fetch=fetch)
+        self.assertTrue(all(url.startswith(FETCH_ORIGIN + '/lista?') for url in urls))
+        saved = result['superflix_channels.json']
+        self.assertEqual(saved['source'], ORIGIN)
+        self.assertEqual(saved['items'][0]['embed_url'], ORIGIN + '/canal/test')
+
     def test_invalid_or_empty_snapshot_cannot_overwrite_last_valid_directory(self):
         for raw in ({'success': False, 'data': []}, {'success': True, 'data': []}):
             with self.assertRaises(ValueError):
