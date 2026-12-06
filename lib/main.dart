@@ -9,6 +9,7 @@ import 'core/models/media_item.dart';
 import 'core/services/poster_sources.dart';
 import 'core/services/provider_playback.dart';
 import 'core/services/catalog_categories.dart';
+import 'core/services/catalog_arrivals.dart';
 import 'features/catalog/category_bar.dart';
 import 'features/downloads/downloads_page.dart';
 import 'core/services/catalog_notices.dart';
@@ -57,6 +58,12 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
   FavoriteState favoriteState = const FavoriteState({}, []);
   List<ContinueEntry> recent = [];
   List<MediaItem> items = [];
+  List<MediaItem> pagedItems = [];
+  final arrivals = CatalogArrivals();
+  DateTime? lastRefresh;
+  bool refreshingCatalog = false;
+  bool readyForRefresh = false;
+  Future<void>? catalogRefresh;
   List<String> errors = [];
   bool loading = true;
   int tab = 0;
@@ -75,13 +82,13 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     CatalogNotices.instance.refreshBadge();
     syncTimer = Timer.periodic(const Duration(minutes: 5), (_) {
-      if (foreground && !syncing) _sync();
+      if (foreground && readyForRefresh) unawaited(_sync());
     });
     _load();
   }
 
   Future<void> _load() async {
-    final cached = await catalog.cached();
+    final cached = await arrivals.sortCached(await catalog.cached());
     final savedFavorites = await favoriteStore.load(known: cached);
     if (!mounted) return;
     setState(() {
@@ -90,25 +97,57 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
       loading = cached.isEmpty;
     });
     await _recent();
+    if (!mounted) return;
+    readyForRefresh = true;
     await _sync();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh() => catalogRefresh ??= _refreshCatalog().whenComplete(
+        () => catalogRefresh = null,
+      );
+
+  Future<void> _refreshCatalog() async {
+    if (!mounted) return;
+    setState(() => refreshingCatalog = true);
     try {
       final r = await catalog.refresh();
-      final merged = catalog.mergeItems([...items, ...r.items]);
-      final savedFavorites = await favoriteStore.load(known: merged);
+      if (!mounted) return;
+      final previous = items;
+      final merged = reconcileHomeCatalog(
+        previous: previous,
+        received: r.items,
+        paged: pagedItems,
+        failures: r.errors,
+        merge: catalog.mergeItems,
+      );
+      final ordered = r.items.isEmpty
+          ? merged
+          : await arrivals.recordAndSort(
+              merged,
+              previous: previous,
+              received: r.items,
+            );
+      final savedFavorites = await favoriteStore.load(known: ordered);
       if (!mounted) return;
       setState(() {
-        if (r.items.isNotEmpty) {
-          items = catalog.mergeItems([...items, ...r.items]);
-        }
+        // Pagination can finish while preferences are loading. Keep those
+        // results but don't put them before the fresh Home snapshot.
+        items = appendHomePages(ordered, pagedItems, catalog.mergeItems);
         favoriteState = savedFavorites;
-        errors = r.errors;
+        errors = r.items.isEmpty && previous.isNotEmpty && r.errors.isEmpty
+            ? ['Catálogo']
+            : r.errors;
+        if (r.items.isNotEmpty && r.errors.isEmpty) {
+          lastRefresh = DateTime.now();
+        }
         loading = false;
       });
-      await CatalogNotices.instance.syncCatalog(r.items);
-      if (category != null) await _selectCategory(category, force: true);
+      unawaited(
+        CatalogNotices.instance.syncCatalog(r.items).catchError((Object _) {}),
+      );
+      if (category != null && r.errors.isEmpty && r.items.isNotEmpty) {
+        await _selectCategory(category, force: true, keepVisible: true);
+      }
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -116,37 +155,50 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
           errors = ['Conexão'];
         });
       }
+    } finally {
+      if (mounted) setState(() => refreshingCatalog = false);
     }
   }
 
-  Future<void> _selectCategory(CatalogCategory? next,
-      {bool force = false}) async {
+  Future<void> _selectCategory(
+    CatalogCategory? next, {
+    bool force = false,
+    bool keepVisible = false,
+  }) async {
     final generation = ++categoryRequest;
     final section = filter;
     setState(() {
       category = next;
-      categoryItems = null;
+      if (!keepVisible) categoryItems = null;
       categoryLoading = next != null;
       loadingMore = false;
       hasMore = true;
     });
     if (next == null) return;
     try {
-      final result = await catalog.category(next,
-          kind: categoryKind(section), force: force);
+      final result = await catalog.category(
+        next,
+        kind: categoryKind(section),
+        force: force,
+      );
       if (!mounted || generation != categoryRequest) return;
       setState(() {
-        categoryItems = result.items;
+        if (!keepVisible || result.items.isNotEmpty || result.errors.isEmpty) {
+          categoryItems = result.items;
+        }
         categoryLoading = false;
       });
       if (result.errors.isNotEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-            content: Text('Algumas fontes desta categoria não responderam.')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Algumas fontes desta categoria não responderam.'),
+          ),
+        );
       }
     } catch (_) {
       if (!mounted || generation != categoryRequest) return;
       setState(() {
-        categoryItems = [];
+        if (!keepVisible) categoryItems = [];
         categoryLoading = false;
       });
     }
@@ -157,12 +209,15 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
     final generation = categoryRequest;
     setState(() => loadingMore = true);
     try {
-      final page =
-          await catalog.more(kind: categoryKind(filter), category: category);
+      final page = await catalog.more(
+        kind: categoryKind(filter),
+        category: category,
+      );
       if (!mounted || generation != categoryRequest) return;
       setState(() {
         if (category == null) {
-          items = catalog.mergeItems([...items, ...page.items]);
+          pagedItems = catalog.mergeItems([...pagedItems, ...page.items]);
+          items = appendHomePages(items, pagedItems, catalog.mergeItems);
         } else {
           categoryItems = page.items;
         }
@@ -170,9 +225,13 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
         loadingMore = false;
       });
       if (page.errors.isNotEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
             content: Text(
-                'Algumas fontes falharam. Toque novamente para tentar as páginas pendentes.')));
+              'Algumas fontes falharam. Toque novamente para tentar as páginas pendentes.',
+            ),
+          ),
+        );
       }
     } catch (_) {
       if (mounted && generation == categoryRequest) {
@@ -181,18 +240,25 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _sync() async {
-    if (syncing) return;
+  Future<void> _sync() {
+    final refresh = _refresh();
+    if (!syncing) unawaited(_syncFollowed(refresh));
+    return refresh;
+  }
+
+  Future<void> _syncFollowed(Future<void> refresh) async {
     syncing = true;
     try {
-      await _refresh();
+      await refresh;
       for (final watched in await CatalogNotices.instance.watched()) {
         if (!mounted || !foreground) break;
         final item = MediaItem.fromJson(
-            Map<String, dynamic>.from(watched['item'] as Map));
+          Map<String, dynamic>.from(watched['item'] as Map),
+        );
         if (item.kind == 'anime') continue;
         final source = MediaSource.fromJson(
-            Map<String, dynamic>.from(watched['source'] as Map));
+          Map<String, dynamic>.from(watched['source'] as Map),
+        );
         try {
           final chapters = await catalog.episodes(source);
           await CatalogNotices.instance.syncChapters(item, source, chapters);
@@ -200,6 +266,8 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
           // One unavailable source must not stop other followed titles.
         }
       }
+    } catch (_) {
+      // Followed-title notices are independent of the Home refresh.
     } finally {
       syncing = false;
     }
@@ -208,7 +276,7 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     foreground = state == AppLifecycleState.resumed;
-    if (foreground) _sync();
+    if (foreground && readyForRefresh) unawaited(_sync());
   }
 
   @override
@@ -294,138 +362,172 @@ class _ShellState extends State<ShellPage> with WidgetsBindingObserver {
         body: IndexedStack(index: tab, children: [
           RefreshIndicator(
               onRefresh: _sync,
-              child: CustomScrollView(slivers: [
-                SliverToBoxAdapter(
-                    child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: Row(children: [
-                              for (final type in [
-                                'Todos',
-                                'Filme',
-                                'Série',
-                                'Novela',
-                                'Reality',
-                                'Anime'
-                              ])
-                                Padding(
-                                    padding: const EdgeInsets.only(right: 8),
-                                    child: ChoiceChip(
-                                        label: Text(type),
-                                        selected: filter == type,
-                                        onSelected: (_) => setState(() {
-                                              filter = type;
-                                              category = null;
-                                              categoryItems = null;
-                                              categoryLoading = false;
-                                              categoryRequest++;
-                                              loadingMore = false;
-                                              hasMore = true;
-                                            })))
-                            ])))),
-                if (filter == 'Anime')
-                  SliverFillRemaining(
-                      child: AnimeCategoryView(
-                          active: tab == 0,
-                          onOpen: (item, episode) =>
-                              _details(item, initialEpisode: episode)))
-                else ...[
-                  if (errors.isNotEmpty)
+              child: CustomScrollView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
                     SliverToBoxAdapter(
                         child: Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Text(
-                                'Algumas fontes não responderam. Exibindo o catálogo salvo.',
-                                style: TextStyle(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant)))),
-                  if (recent.isNotEmpty)
-                    SliverToBoxAdapter(
-                        child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-                            child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  const Text('Continuar assistindo',
-                                      style: TextStyle(
-                                          fontSize: 20,
-                                          fontWeight: FontWeight.bold)),
-                                  for (final entry in recent.take(5))
-                                    ListTile(
-                                        contentPadding: EdgeInsets.zero,
-                                        leading: const Icon(
-                                            Icons.play_circle_outline),
-                                        title: Text(entry.item.title),
-                                        subtitle: Text(
-                                            '${entry.position.position.inMinutes} min de ${entry.position.duration.inMinutes} min'),
-                                        onTap: () =>
-                                            _details(entry.item, resume: entry))
-                                ]))),
-                  if (loading)
-                    const SliverFillRemaining(
-                        child: Center(child: CircularProgressIndicator()))
-                  else ...[
-                    if (visible.isNotEmpty)
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(children: [
+                                  for (final type in [
+                                    'Todos',
+                                    'Filme',
+                                    'Série',
+                                    'Novela',
+                                    'Reality',
+                                    'Anime'
+                                  ])
+                                    Padding(
+                                        padding:
+                                            const EdgeInsets.only(right: 8),
+                                        child: ChoiceChip(
+                                            label: Text(type),
+                                            selected: filter == type,
+                                            onSelected: (_) => setState(() {
+                                                  filter = type;
+                                                  category = null;
+                                                  categoryItems = null;
+                                                  categoryLoading = false;
+                                                  categoryRequest++;
+                                                  loadingMore = false;
+                                                  hasMore = true;
+                                                })))
+                                ])))),
+                    if (filter == 'Anime')
+                      SliverFillRemaining(
+                          child: AnimeCategoryView(
+                              active: tab == 0,
+                              onOpen: (item, episode) =>
+                                  _details(item, initialEpisode: episode)))
+                    else ...[
                       SliverToBoxAdapter(
-                          child: HeroCard(
-                              item: visible.first,
-                              onOpen: () => _details(visible.first))),
-                    SliverToBoxAdapter(
-                        child: CategoryBar(
-                            section: filter,
-                            selected: category,
-                            onSelected: _selectCategory)),
-                    if (categoryLoading)
-                      const SliverToBoxAdapter(
-                          child: LinearProgressIndicator()),
-                    if (!categoryLoading && visible.isEmpty)
-                      const SliverToBoxAdapter(
-                          child: Padding(
-                              padding: EdgeInsets.all(24),
-                              child: Text(
-                                  'Nenhum título retornado nesta categoria.'))),
-                    const SliverToBoxAdapter(
                         child: Padding(
-                            padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
-                            child: Text('Mais títulos',
-                                style: TextStyle(
-                                    fontSize: 22,
-                                    fontWeight: FontWeight.bold)))),
-                    SliverPadding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-                        sliver: SliverGrid(
-                            delegate: SliverChildBuilderDelegate(
-                                (context, index) => PosterCard(
-                                    item: exploreItems[index],
-                                    onOpen: () =>
-                                        _details(exploreItems[index])),
-                                childCount: exploreItems.length),
-                            gridDelegate:
-                                const SliverGridDelegateWithMaxCrossAxisExtent(
-                                    maxCrossAxisExtent: 180,
-                                    childAspectRatio: .58,
-                                    crossAxisSpacing: 12,
-                                    mainAxisSpacing: 16))),
-                    if (filter != 'Novela' && filter != 'Reality')
-                      SliverToBoxAdapter(
-                          child: Padding(
-                              padding: const EdgeInsets.all(16),
-                              child: OutlinedButton.icon(
-                                  onPressed:
-                                      loadingMore || categoryLoading || !hasMore
+                          padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  refreshingCatalog
+                                      ? 'Atualizando catálogo…'
+                                      : errors.isNotEmpty
+                                          ? 'Atualização incompleta'
+                                          : lastRefresh == null
+                                              ? 'Catálogo'
+                                              : 'Catálogo atualizado às ${TimeOfDay.fromDateTime(lastRefresh!).format(context)}',
+                                  style: Theme.of(context).textTheme.bodySmall,
+                                ),
+                              ),
+                              IconButton(
+                                tooltip: 'Atualizar catálogo',
+                                onPressed: !readyForRefresh || refreshingCatalog
+                                    ? null
+                                    : () => unawaited(_sync()),
+                                icon: const Icon(Icons.refresh),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (errors.isNotEmpty)
+                        SliverToBoxAdapter(
+                            child: Padding(
+                                padding: const EdgeInsets.all(16),
+                                child: Text(
+                                    'Algumas fontes não responderam. Mostrando os títulos disponíveis.',
+                                    style: TextStyle(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant)))),
+                      if (recent.isNotEmpty)
+                        SliverToBoxAdapter(
+                            child: Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      const Text('Continuar assistindo',
+                                          style: TextStyle(
+                                              fontSize: 20,
+                                              fontWeight: FontWeight.bold)),
+                                      for (final entry in recent.take(5))
+                                        ListTile(
+                                            contentPadding: EdgeInsets.zero,
+                                            leading: const Icon(
+                                                Icons.play_circle_outline),
+                                            title: Text(entry.item.title),
+                                            subtitle: Text(
+                                                '${entry.position.position.inMinutes} min de ${entry.position.duration.inMinutes} min'),
+                                            onTap: () => _details(entry.item,
+                                                resume: entry))
+                                    ]))),
+                      if (loading)
+                        const SliverFillRemaining(
+                            child: Center(child: CircularProgressIndicator()))
+                      else ...[
+                        if (visible.isNotEmpty)
+                          SliverToBoxAdapter(
+                              child: HeroCard(
+                                  item: visible.first,
+                                  onOpen: () => _details(visible.first))),
+                        SliverToBoxAdapter(
+                            child: CategoryBar(
+                                section: filter,
+                                selected: category,
+                                onSelected: _selectCategory)),
+                        if (categoryLoading)
+                          const SliverToBoxAdapter(
+                              child: LinearProgressIndicator()),
+                        if (!categoryLoading && visible.isEmpty)
+                          const SliverToBoxAdapter(
+                              child: Padding(
+                                  padding: EdgeInsets.all(24),
+                                  child: Text(
+                                      'Nenhum título retornado nesta categoria.'))),
+                        const SliverToBoxAdapter(
+                            child: Padding(
+                                padding: EdgeInsets.fromLTRB(16, 20, 16, 12),
+                                child: Text('Mais títulos',
+                                    style: TextStyle(
+                                        fontSize: 22,
+                                        fontWeight: FontWeight.bold)))),
+                        SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                            sliver: SliverGrid(
+                                delegate: SliverChildBuilderDelegate(
+                                    (context, index) => PosterCard(
+                                        item: exploreItems[index],
+                                        onOpen: () =>
+                                            _details(exploreItems[index])),
+                                    childCount: exploreItems.length),
+                                gridDelegate:
+                                    const SliverGridDelegateWithMaxCrossAxisExtent(
+                                        maxCrossAxisExtent: 180,
+                                        childAspectRatio: .58,
+                                        crossAxisSpacing: 12,
+                                        mainAxisSpacing: 16))),
+                        if (filter != 'Novela' && filter != 'Reality')
+                          SliverToBoxAdapter(
+                              child: Padding(
+                                  padding: const EdgeInsets.all(16),
+                                  child: OutlinedButton.icon(
+                                      onPressed: loadingMore ||
+                                              categoryLoading ||
+                                              !hasMore
                                           ? null
                                           : _more,
-                                  icon: const Icon(Icons.expand_more),
-                                  label: Text(loadingMore
-                                      ? 'Carregando...'
-                                      : hasMore
-                                          ? 'Carregar mais títulos'
-                                          : 'Fim do catálogo disponível'))))
-                  ]
-                ]
-              ])),
+                                      icon: const Icon(Icons.expand_more),
+                                      label: Text(loadingMore
+                                          ? 'Carregando...'
+                                          : hasMore
+                                              ? 'Carregar mais títulos'
+                                              : 'Fim do catálogo disponível'))))
+                      ]
+                    ]
+                  ])),
           ListView(padding: const EdgeInsets.all(16), children: [
             const Text('Minha lista',
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),

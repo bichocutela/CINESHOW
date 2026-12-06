@@ -121,6 +121,12 @@ class LiveCatalog {
           if (items.isNotEmpty) await _save(items);
         }
         return CatalogResult(items, []);
+      } catch (_) {
+        if (query == null && previous.isNotEmpty) {
+          return CatalogResult(previous, ['API']);
+        }
+        // Continue with the app's usual public sources if the optional API
+        // fails and there is no saved home catalog (or this is a search).
       } finally {
         client.close();
       }

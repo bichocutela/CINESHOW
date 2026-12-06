@@ -7,7 +7,15 @@ import 'source_html.dart';
 import 'source_session.dart';
 import 'audio_metadata.dart';
 
-const superflixOrigin = 'https://superflixapi.fun';
+import 'source_origins.dart';
+
+export 'source_origins.dart' show superflixOrigin;
+
+bool _trustedSuperflixUrl(Uri uri) =>
+    uri.scheme == 'https' &&
+    uri.userInfo.isEmpty &&
+    (uri.origin == superflixOrigin || uri.origin == superflixLegacyOrigin);
+
 bool hasCatalogNextPage(String html, int page) =>
     RegExp('(?:[?&]|&amp;)(?:page|paged)=${page + 1}(?:&|["\x27<>\\s])')
         .hasMatch(html);
@@ -23,7 +31,7 @@ List<MediaItem> parseSuperflixCards(String html,
     final a = attributes(button[0]!);
     try {
       final uri = Uri.parse(utf8.decode(base64Decode(a['data-embed']!)));
-      if (uri.origin != superflixOrigin ||
+      if (!_trustedSuperflixUrl(uri) ||
           !RegExp(r'^/(?:filme|serie)/(?:tt\d{7,10}|\d+)/?$')
               .hasMatch(uri.path)) {
         continue;
@@ -43,7 +51,8 @@ List<MediaItem> parseSuperflixCards(String html,
           audioLabel(plain(heading < 0 ? '' : block.substring(0, heading)));
       final resolvedKind =
           uri.path.startsWith('/filme/') ? 'movie' : kind ?? 'series';
-      result[uri.toString()] = MediaItem(
+      final pageUrl = canonicalSourceUrl(uri.toString());
+      result[pageUrl] = MediaItem(
           id: 'superflix:${uri.path}',
           title: title,
           description: '',
@@ -60,7 +69,7 @@ List<MediaItem> parseSuperflixCards(String html,
                 sourceId: uri.pathSegments.lastWhere((v) => v.isNotEmpty),
                 imdbId: imdbId,
                 audio: audio,
-                pageUrl: uri.toString(),
+                pageUrl: pageUrl,
                 posterUrl: image)
           ]);
     } catch (_) {}
@@ -73,7 +82,8 @@ List<Map<String, dynamic>> parseSuperflixLive(String body,
   final raw = jsonDecode(body.replaceFirst('\ufeff', '').trim());
   if (raw is! Map ||
       (!snapshot && raw['success'] != true) ||
-      (snapshot && raw['source'] != superflixOrigin)) {
+      (snapshot &&
+          ![superflixOrigin, superflixLegacyOrigin].contains(raw['source']))) {
     throw const FormatException('Invalid live directory');
   }
   final data = raw[snapshot ? 'items' : 'data'];
@@ -87,16 +97,16 @@ List<Map<String, dynamic>> parseSuperflixLive(String body,
             .contains('${v['category']}'.toLowerCase())) {
       continue;
     }
-    final uri = Uri.tryParse('${v[events ? 'play_event_url' : 'embed_url']}');
+    final key = events ? 'play_event_url' : 'embed_url';
+    final uri = Uri.tryParse('${v[key]}');
     if (uri == null ||
-        uri.scheme != 'https' ||
-        uri.origin != superflixOrigin ||
-        uri.userInfo.isNotEmpty ||
+        !_trustedSuperflixUrl(uri) ||
         !uri.path.startsWith(events ? '/eventos/' : '/canal/')) {
       continue;
     }
     final name = v[events ? 'title' : 'name'];
     if (name is! String || name.trim().isEmpty) continue;
+    v[key] = canonicalSourceUrl(uri.toString());
     rows.add(v);
   }
   return rows;
@@ -193,6 +203,9 @@ class SuperflixService {
       final body = await session.get(
           '/lista?category=${events ? 'eventos' : 'canais'}&format=json&limit=500');
       final rows = parseSuperflixLive(body, events: events);
+      if (!events && rows.isEmpty) {
+        throw const FormatException('No recognized channels in live directory');
+      }
       usingSnapshot = false;
       lastUpdatedAt = DateTime.now().toUtc();
       return rows;

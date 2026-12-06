@@ -6,7 +6,6 @@ import 'source_origins.dart';
 import 'novelasflix.dart';
 import 'anime_catalog.dart';
 import 'mega_catalog.dart';
-import 'superflix_catalog.dart';
 import 'player_migrations.dart';
 import 'tv_aberta.dart';
 

@@ -1,3 +1,6 @@
+const superflixOrigin = 'https://superflixapi.boats';
+const superflixLegacyOrigin = 'https://superflixapi.fun';
+
 const origins = {
   'tvaberta': 'https://tvabertaonline.bbroot.com',
   'rtfilmes': 'https://filmesamadoresgratis.com',
@@ -7,13 +10,14 @@ const origins = {
   'amyflix': 'https://amyflix.net',
   'animesonlinecc': 'https://animesonlinecc.to',
   'megafilmes': 'https://megafilmeshd1.com',
-  'superflix': 'https://superflixapi.fun'
+  'superflix': superflixOrigin
 };
 const sourceHostAliases = {
   'tvabertaonline.bbroot.com': 'tvaberta',
   'animesonlinecc.to': 'animesonlinecc',
   'megafilmeshd1.com': 'megafilmes',
   'superflixapi.fun': 'superflix',
+  'superflixapi.boats': 'superflix',
   'amyflix.net': 'amyflix',
   'amyflix.com': 'amyflix',
   'novelasflix.lol': 'novelasflix',

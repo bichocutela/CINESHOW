@@ -44,6 +44,38 @@ String snapshot({bool events = false}) => jsonEncode({
     });
 
 void main() {
+  test(
+      'SuperFlix migrates the catalog without discarding old trusted snapshots',
+      () {
+    const legacy = 'https://superflixapi.fun';
+    expect(superflixOrigin, 'https://superflixapi.boats');
+    final channel = {
+      'name': 'Canal de teste',
+      'embed_url': '$legacy/canal/test',
+      'is_active': true,
+    };
+    final backup = {
+      'source': legacy,
+      'items': [
+        channel,
+        {
+          ...channel,
+          'name': 'Outro site',
+          'embed_url': 'https://other.test/canal/test'
+        },
+      ],
+    };
+    final decoded = parseSuperflixLive(jsonEncode(backup), snapshot: true);
+    expect(decoded.single['embed_url'], '$superflixOrigin/canal/test');
+    final current = parseSuperflixLive(jsonEncode({
+      'success': true,
+      'data': [
+        {...channel, 'embed_url': '$superflixOrigin/canal/novo'},
+      ],
+    }));
+    expect(current.single['embed_url'], '$superflixOrigin/canal/novo');
+  });
+
   test('source exposes ten actors and an explicitly labelled IMDb score', () {
     final html = fixture('source_credits');
     final credits = publishedCredits(html);
