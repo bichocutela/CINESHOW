@@ -1192,6 +1192,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   Future<void> _updates() async {
     setState(() {
       checking = true;
+      available = null;
       message = '';
     });
     final client = http.Client();
@@ -1205,7 +1206,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       if (response.statusCode != 200) throw StateError('Sem release');
       final json = jsonDecode(response.body) as Map<String, dynamic>;
       final current = await PackageInfo.fromPlatform();
-      final tag = json['tag_name'] as String;
+      final tag = json['tag_name'];
+      if (tag is! String ||
+          !UpdateRelease.isReleaseTag(tag) ||
+          json['draft'] == true ||
+          json['prerelease'] == true) {
+        throw const FormatException('Release final inválido.');
+      }
       final newer = UpdateRelease.isNewer(tag, current.version);
       final release = UpdateRelease.fromGitHub(json);
       if (!mounted) return;
